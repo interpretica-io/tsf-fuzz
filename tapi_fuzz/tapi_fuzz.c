@@ -492,12 +492,18 @@ fuzz_stats_libfuzzer(const char *text, tapi_fuzz_stats *stats)
 
         found = true;
 
-        /* The number right after '#' is how many inputs have run. */
+        /*
+         * The number right after '#' is how many inputs have run. Stop it
+         * at a colon as well as whitespace: libFuzzer's -jobs/-fork summary
+         * lines read "#<n>: cov: ... job: K", and the trailing colon makes
+         * the parse fail, leaving execs at 0 on an otherwise healthy
+         * fork-mode run (which the progress check would then reject).
+         */
         {
             uintmax_t executed;
             char *digits = TE_STRDUP(line + 1);
 
-            digits[strcspn(digits, " \t")] = '\0';
+            digits[strcspn(digits, " \t:")] = '\0';
             if (te_strtoumax(digits, 10, &executed) == 0)
                 stats->execs = executed;
             free(digits);
@@ -630,6 +636,20 @@ fuzz_stats_aflpp(const char *ta, const tapi_fuzz_opt *opt,
     return found;
 }
 
+/*
+ * libFuzzer prints this and exits without fuzzing when the target carries
+ * no coverage instrumentation. The "#N INITED" line is still emitted, so
+ * the stats parse as valid with a near-zero exec count; record the
+ * condition so the progress check can reject the hollow run outright.
+ */
+static bool
+fuzz_not_instrumented(const char *text)
+{
+    return text != NULL &&
+           (strstr(text, "no interesting inputs were found") != NULL ||
+            strstr(text, "is the code instrumented for coverage") != NULL);
+}
+
 /* See description in tapi_fuzz.h */
 te_errno
 tapi_fuzz_get_stats(tapi_fuzz_app *app, tapi_fuzz_stats *stats)
@@ -647,6 +667,8 @@ tapi_fuzz_get_stats(tapi_fuzz_app *app, tapi_fuzz_stats *stats)
             /* libFuzzer writes its progress to stderr. */
             stats->valid = fuzz_stats_libfuzzer(output.err, stats) ||
                            fuzz_stats_libfuzzer(output.out, stats);
+            stats->not_instrumented = fuzz_not_instrumented(output.err) ||
+                                      fuzz_not_instrumented(output.out);
             break;
 
         case TAPI_FUZZ_AFLPP:
@@ -689,18 +711,35 @@ te_errno
 tapi_fuzz_check_progress(const tapi_fuzz_stats *stats, uint64_t min_execs,
                          uint64_t min_coverage, tapi_cybersec_report *report)
 {
+    /*
+     * no-statistics, not-instrumented and no-progress mean the campaign did
+     * not really fuzz; these are test-integrity failures and must fail
+     * regardless of the caller's per-scenario severity floor, so they are
+     * CRITICAL. low-coverage is softer (a real run that reached little of
+     * the target) and stays HIGH for the severity knob to weigh.
+     */
     if (!stats->valid)
     {
-        tapi_cybersec_report_add(report, TAPI_CYBERSEC_SEV_HIGH,
+        tapi_cybersec_report_add(report, TAPI_CYBERSEC_SEV_CRITICAL,
                                  "fuzz.no-statistics", "campaign",
                                  "the fuzzer left nothing to read, so there "
                                  "is no evidence it ran");
         return 0;
     }
 
+    if (stats->not_instrumented)
+    {
+        tapi_cybersec_report_add(report, TAPI_CYBERSEC_SEV_CRITICAL,
+                                 "fuzz.not-instrumented", "campaign",
+                                 "libFuzzer found no coverage instrumentation "
+                                 "and exited without fuzzing: the harness was "
+                                 "built without SanitizerCoverage, so the "
+                                 "campaign is hollow");
+    }
+
     if (min_execs != 0 && stats->execs < min_execs)
     {
-        tapi_cybersec_report_add(report, TAPI_CYBERSEC_SEV_HIGH,
+        tapi_cybersec_report_add(report, TAPI_CYBERSEC_SEV_CRITICAL,
                                  "fuzz.no-progress", "campaign",
                                  "only %" PRIu64 " inputs were executed, "
                                  "fewer than the %" PRIu64 " a working "

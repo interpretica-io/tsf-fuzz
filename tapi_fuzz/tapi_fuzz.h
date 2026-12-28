@@ -158,6 +158,12 @@ typedef struct tapi_fuzz_app tapi_fuzz_app;
 typedef struct tapi_fuzz_stats {
     /** @c true if anything could be read at all. */
     bool valid;
+    /**
+     * @c true if libFuzzer reported it had no coverage instrumentation to
+     * work with ("no interesting inputs"/not instrumented) and exited
+     * without fuzzing - a hollow run that never actually ran the target.
+     */
+    bool not_instrumented;
     /** Inputs executed. */
     uint64_t execs;
     /** Inputs per second. */
